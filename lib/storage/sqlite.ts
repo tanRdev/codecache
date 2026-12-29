@@ -1,3 +1,4 @@
+import { rmSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { and, desc, eq, inArray, like } from "drizzle-orm";
@@ -5,6 +6,7 @@ import { getDb, setDatabasePathOverride } from "@/lib/drizzle";
 import {
   attachmentsTable,
   pendingAttachmentUploadsTable,
+  pendingAttachmentDeletionsTable,
   snippetTagsTable,
   snippetsTable,
   usersTable,
@@ -36,7 +38,7 @@ export function configureLocalStorage(input: {
 export async function ensureLocalUser(userId: string) {
   const now = new Date().toISOString();
 
-  await getDb()
+  await getStorageDb()
     .insert(usersTable)
     .values({
       id: userId,
@@ -108,6 +110,30 @@ function getAttachmentPath(storageKey: string) {
   return attachmentPath;
 }
 
+function drainAttachmentDeletions(db: ReturnType<typeof getDb>) {
+  const pending = db.select().from(pendingAttachmentDeletionsTable).all();
+  for (const { storage_key: storageKey } of pending) {
+    // Only remove files no longer referenced by attachment metadata.
+    const referenced = db.select({ id: attachmentsTable.id }).from(attachmentsTable)
+      .where(eq(attachmentsTable.storage_key, storageKey)).get();
+    if (referenced) continue;
+    try {
+      rmSync(getAttachmentPath(storageKey), { force: true });
+    } catch {
+      // Keep the durable intent; later storage access retries cleanup.
+      continue;
+    }
+    db.delete(pendingAttachmentDeletionsTable)
+      .where(eq(pendingAttachmentDeletionsTable.storage_key, storageKey)).run();
+  }
+}
+
+function getStorageDb() {
+  const db = getDb();
+  drainAttachmentDeletions(db);
+  return db;
+}
+
 async function getSnippetTagsByIds(snippetIds: string[]) {
   const tagMap = new Map<string, string[]>();
 
@@ -115,7 +141,7 @@ async function getSnippetTagsByIds(snippetIds: string[]) {
     return tagMap;
   }
 
-  const db = getDb();
+  const db = getStorageDb();
   const rows = await db
     .select({ snippetId: snippetTagsTable.snippet_id, tag: snippetTagsTable.tag })
     .from(snippetTagsTable)
@@ -135,7 +161,7 @@ async function getSnippetTagsByIds(snippetIds: string[]) {
 }
 
 async function getOwnedSnippet(userId: string, snippetId: string) {
-  const db = getDb();
+  const db = getStorageDb();
   const rows = await db
     .select()
     .from(snippetsTable)
@@ -146,7 +172,7 @@ async function getOwnedSnippet(userId: string, snippetId: string) {
 }
 
 async function getOwnedAttachment(userId: string, attachmentId: string) {
-  const db = getDb();
+  const db = getStorageDb();
   const rows = await db
     .select({
       id: attachmentsTable.id,
@@ -181,7 +207,7 @@ async function getOwnedAttachment(userId: string, attachmentId: string) {
 }
 
 export async function listSnippets(userId: string, input?: SearchSnippetsInput) {
-  const db = getDb();
+  const db = getStorageDb();
   const filters = [eq(snippetsTable.user_id, userId)];
   const query = input?.query?.trim();
 
@@ -218,7 +244,7 @@ export async function listSnippets(userId: string, input?: SearchSnippetsInput) 
 }
 
 export async function getUserTags(userId: string) {
-  const db = getDb();
+  const db = getStorageDb();
   const snippetRows = await db
     .select({ id: snippetsTable.id })
     .from(snippetsTable)
@@ -238,7 +264,7 @@ export async function getUserTags(userId: string) {
 }
 
 export async function getSnippetTags(snippetId: string) {
-  const db = getDb();
+  const db = getStorageDb();
   const rows = await db
     .select({ tag: snippetTagsTable.tag })
     .from(snippetTagsTable)
@@ -260,114 +286,96 @@ export async function getSnippetById(userId: string, snippetId: string): Promise
 }
 
 export async function createSnippet(input: CreateSnippetRecordInput) {
-  const db = getDb();
+  const db = getStorageDb();
   const now = new Date().toISOString();
   const tags = normalizeTags(input.tags);
 
-  await db.insert(snippetsTable).values({
-    id: input.id,
-    user_id: input.userId,
-    title: input.title,
-    description: input.description,
-    notes: input.notes,
-    language: input.language,
-    code: input.code,
-    search_text: buildSearchText({
-      code: input.code,
-      description: input.description,
-      language: input.language,
-      notes: input.notes,
-      tags,
+  db.transaction((tx) => {
+    tx.insert(snippetsTable).values({
+      id: input.id,
+      user_id: input.userId,
       title: input.title,
-    }),
-    created_at: now,
-    updated_at: now,
-  });
+      description: input.description,
+      notes: input.notes,
+      language: input.language,
+      code: input.code,
+      search_text: buildSearchText({
+        code: input.code,
+        description: input.description,
+        language: input.language,
+        notes: input.notes,
+        tags,
+        title: input.title,
+      }),
+      created_at: now,
+      updated_at: now,
+    }).run();
 
-  if (tags.length > 0) {
-    await db.insert(snippetTagsTable).values(
-      tags.map((tag) => ({
+    if (tags.length > 0) {
+      tx.insert(snippetTagsTable).values(tags.map((tag) => ({
         id: crypto.randomUUID(),
         snippet_id: input.id,
         tag,
         created_at: now,
-      }))
-    );
-  }
+      }))).run();
+    }
+  });
 
   return { id: input.id };
 }
 
 export async function updateSnippet(userId: string, snippetId: string, input: UpdateSnippetRecordInput) {
-  const db = getDb();
-  const existing = await getOwnedSnippet(userId, snippetId);
+  const db = getStorageDb();
+  return db.transaction((tx) => {
+    const existing = tx.select().from(snippetsTable)
+      .where(and(eq(snippetsTable.id, snippetId), eq(snippetsTable.user_id, userId))).get();
+    if (!existing) return false;
 
-  if (!existing) {
-    return false;
-  }
+    const title = input.title ?? existing.title;
+    const description = input.description !== undefined ? input.description : existing.description;
+    const notes = input.notes !== undefined ? input.notes : existing.notes;
+    const language = input.language ?? existing.language;
+    const code = input.code ?? existing.code;
+    const tags = input.tags !== undefined
+      ? normalizeTags(input.tags)
+      : tx.select({ tag: snippetTagsTable.tag }).from(snippetTagsTable)
+        .where(eq(snippetTagsTable.snippet_id, snippetId)).orderBy(snippetTagsTable.created_at).all().map((row) => row.tag);
 
-  const title = input.title ?? existing.title;
-  const description = input.description !== undefined ? input.description : existing.description;
-  const notes = input.notes !== undefined ? input.notes : existing.notes;
-  const language = input.language ?? existing.language;
-  const code = input.code ?? existing.code;
-  const tags = input.tags !== undefined
-    ? normalizeTags(input.tags)
-    : await getSnippetTags(snippetId);
-
-  await db
-    .update(snippetsTable)
-    .set({
-      title,
-      description,
-      notes,
-      language,
-      code,
-      search_text: buildSearchText({
-        code,
-        description,
-        language,
-        notes,
-        tags,
-        title,
-      }),
+    tx.update(snippetsTable).set({
+      title, description, notes, language, code,
+      search_text: buildSearchText({ code, description, language, notes, tags, title }),
       updated_at: new Date().toISOString(),
-    })
-    .where(and(eq(snippetsTable.id, snippetId), eq(snippetsTable.user_id, userId)));
+    }).where(and(eq(snippetsTable.id, snippetId), eq(snippetsTable.user_id, userId))).run();
 
-  if (input.tags !== undefined) {
-    await db.delete(snippetTagsTable).where(eq(snippetTagsTable.snippet_id, snippetId));
-    if (tags.length > 0) {
-      const now = new Date().toISOString();
-      await db.insert(snippetTagsTable).values(
-        tags.map((tag) => ({
-          id: crypto.randomUUID(),
-          snippet_id: snippetId,
-          tag,
-          created_at: now,
-        }))
-      );
+    if (input.tags !== undefined) {
+      tx.delete(snippetTagsTable).where(eq(snippetTagsTable.snippet_id, snippetId)).run();
+      if (tags.length > 0) {
+        const now = new Date().toISOString();
+        tx.insert(snippetTagsTable).values(tags.map((tag) => ({
+          id: crypto.randomUUID(), snippet_id: snippetId, tag, created_at: now,
+        }))).run();
+      }
     }
-  }
-
-  return true;
+    return true;
+  }, { behavior: "immediate" });
 }
 
 export async function deleteSnippet(userId: string, snippetId: string) {
-  const existing = await getOwnedSnippet(userId, snippetId);
-
-  if (!existing) {
-    return false;
-  }
-
-  const attachments = await listAttachments(userId, snippetId);
-  for (const attachment of attachments) {
-    await rm(getAttachmentPath(attachment.storage_key), { force: true });
-  }
-
-  const db = getDb();
-  await db.delete(snippetsTable).where(and(eq(snippetsTable.id, snippetId), eq(snippetsTable.user_id, userId)));
-  return true;
+  const db = getStorageDb();
+  const deleted = db.transaction((tx) => {
+    const existing = tx.select({ id: snippetsTable.id }).from(snippetsTable)
+      .where(and(eq(snippetsTable.id, snippetId), eq(snippetsTable.user_id, userId))).get();
+    if (!existing) return false;
+    const attachments = tx.select({ storage_key: attachmentsTable.storage_key }).from(attachmentsTable)
+      .where(eq(attachmentsTable.snippet_id, snippetId)).all();
+    if (attachments.length > 0) {
+      tx.insert(pendingAttachmentDeletionsTable).values(attachments).onConflictDoNothing().run();
+    }
+    tx.delete(snippetsTable).where(and(eq(snippetsTable.id, snippetId), eq(snippetsTable.user_id, userId))).run();
+    return true;
+  }, { behavior: "immediate" });
+  drainAttachmentDeletions(db);
+  return deleted;
 }
 
 export async function listAttachments(userId: string, snippetId: string) {
@@ -377,7 +385,7 @@ export async function listAttachments(userId: string, snippetId: string) {
     return [];
   }
 
-  const db = getDb();
+  const db = getStorageDb();
   return db
     .select()
     .from(attachmentsTable)
@@ -390,7 +398,7 @@ export async function getAttachmentById(userId: string, attachmentId: string) {
 }
 
 export async function saveAttachment(input: CreateAttachmentRecordInput) {
-  const db = getDb();
+  const db = getStorageDb();
   await db.insert(attachmentsTable).values({
     id: input.id,
     snippet_id: input.snippetId,
@@ -411,7 +419,7 @@ export async function saveAttachment(input: CreateAttachmentRecordInput) {
 }
 
 export async function savePendingAttachmentUpload(input: PendingAttachmentUploadRecord) {
-  const db = getDb();
+  const db = getStorageDb();
   await db.delete(pendingAttachmentUploadsTable).where(eq(pendingAttachmentUploadsTable.file_id, input.fileId));
   await db.insert(pendingAttachmentUploadsTable).values({
     file_id: input.fileId,
@@ -427,7 +435,7 @@ export async function savePendingAttachmentUpload(input: PendingAttachmentUpload
 }
 
 export async function getPendingAttachmentUpload(userId: string, fileId: string) {
-  const db = getDb();
+  const db = getStorageDb();
   const rows = await db
     .select()
     .from(pendingAttachmentUploadsTable)
@@ -458,7 +466,7 @@ export async function getPendingAttachmentUpload(userId: string, fileId: string)
 }
 
 export async function deletePendingAttachmentUpload(userId: string, fileId: string) {
-  const db = getDb();
+  const db = getStorageDb();
   await db
     .delete(pendingAttachmentUploadsTable)
     .where(and(eq(pendingAttachmentUploadsTable.file_id, fileId), eq(pendingAttachmentUploadsTable.user_id, userId)));
@@ -484,17 +492,18 @@ export async function storeAttachmentBinary(
 }
 
 export async function deleteAttachment(userId: string, attachmentId: string) {
-  const attachment = await getOwnedAttachment(userId, attachmentId);
-
-  if (!attachment) {
-    return false;
-  }
-
-  await rm(getAttachmentPath(attachment.storage_key), { force: true });
-
-  const db = getDb();
-  await db.delete(attachmentsTable).where(eq(attachmentsTable.id, attachmentId));
-  return true;
+  const db = getStorageDb();
+  const deleted = db.transaction((tx) => {
+    const attachment = tx.select({ storage_key: attachmentsTable.storage_key }).from(attachmentsTable)
+      .innerJoin(snippetsTable, eq(snippetsTable.id, attachmentsTable.snippet_id))
+      .where(and(eq(attachmentsTable.id, attachmentId), eq(snippetsTable.user_id, userId))).get();
+    if (!attachment) return false;
+    tx.insert(pendingAttachmentDeletionsTable).values(attachment).onConflictDoNothing().run();
+    tx.delete(attachmentsTable).where(eq(attachmentsTable.id, attachmentId)).run();
+    return true;
+  }, { behavior: "immediate" });
+  drainAttachmentDeletions(db);
+  return deleted;
 }
 
 export async function getAttachmentDownloadTarget(userId: string, attachmentId: string) {

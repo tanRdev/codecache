@@ -164,10 +164,8 @@ export async function getAttachmentDownload(
 }
 
 export async function deleteAttachment(context: CacheContext, attachmentId: string) {
-  const [attachment, deleted] = await Promise.all([
-    sqlite.getAttachmentById(context.userId, attachmentId),
-    sqlite.deleteAttachment(context.userId, attachmentId),
-  ]);
+  const attachment = await sqlite.getAttachmentById(context.userId, attachmentId);
+  const deleted = await sqlite.deleteAttachment(context.userId, attachmentId);
 
   if (!deleted) {
     throw createNotFoundError("Attachment not found");

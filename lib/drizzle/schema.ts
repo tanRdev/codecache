@@ -75,6 +75,11 @@ export const attachmentsTable = sqliteTable(
   })
 );
 
+// Durable cleanup intents survive process interruption after metadata deletion.
+export const pendingAttachmentDeletionsTable = sqliteTable("pending_attachment_deletions", {
+  storage_key: text("storage_key").primaryKey(),
+});
+
 export const pendingAttachmentUploadsTable = sqliteTable(
   "pending_attachment_uploads",
   {

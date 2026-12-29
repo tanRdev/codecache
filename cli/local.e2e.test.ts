@@ -31,9 +31,10 @@ describe("local CLI", () => {
   });
 
   async function run(...args: string[]) {
+    const entry = process.env.CACHE_TEST_CLI_ENTRY ?? path.join(process.cwd(), "bin", "cache.js");
     const result = await execFileAsync(
       process.execPath,
-      [path.join(process.cwd(), "bin", "cache.js"), ...args, "--format", "json"],
+      [entry, ...args, "--format", "json"],
       {
         env: {
           ...process.env,
@@ -92,6 +93,18 @@ describe("local CLI", () => {
       ],
     });
 
+    const reinitialized = await run("init", "--name", "local");
+    expect(reinitialized).toEqual(initialized);
+    await expect(run("search", "retry")).resolves.toMatchObject({
+      ok: true,
+      data: [{ id: snippetId, tags: ["typescript"] }],
+    });
+    await expect(run("init", "--name", "local", "--user-id", "different-owner")).rejects.toThrow();
+    await expect(run("search", "retry")).resolves.toMatchObject({
+      ok: true,
+      data: [{ id: snippetId }],
+    });
+
     const validation = await run("storage", "validate");
     expect(validation).toMatchObject({
       ok: true,
@@ -134,5 +147,5 @@ describe("local CLI", () => {
     await expect(readFile(exportedAttachmentPath, "utf8")).resolves.toBe(
       "Add jitter before production use.\n"
     );
-  }, 20_000);
+  }, 30_000);
 });

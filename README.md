@@ -40,7 +40,7 @@ cache add ./src/use-local-storage.ts --tag react --tag typescript
 cache search local-storage
 ```
 
-`cache init` creates a local profile and database automatically. On macOS, the
+`cache init` creates a local profile and database automatically. Running it again with the same profile name reuses that profile and its existing library. Use a new profile name to select a different database or owner. On macOS, the
 default database is stored under `~/Library/Application Support/Cache/`.
 
 To run the current source checkout:
@@ -140,7 +140,7 @@ npm run verify
 - Remote API tokens are redacted from human and structured CLI output.
 - The full web app binds data to a single configured owner.
 - Marketing deployments deny application and API routes.
-- Back up both the SQLite database and attachments directory.
+- Back up both the SQLite database and attachments directory. Attachment deletion commits metadata first, then removes the file; if cleanup is interrupted or fails, it retries on subsequent storage access.
 
 See [SECURITY.md](./SECURITY.md) for vulnerability reporting and
 [CONTRIBUTING.md](./CONTRIBUTING.md) for development guidance.

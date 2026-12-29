@@ -92,6 +92,10 @@ function ensureSchema(client: SqliteClient) {
 
     CREATE INDEX IF NOT EXISTS attachments_snippet_id_idx ON attachments(snippet_id);
 
+    CREATE TABLE IF NOT EXISTS pending_attachment_deletions (
+      storage_key TEXT PRIMARY KEY
+    );
+
     CREATE TABLE IF NOT EXISTS pending_attachment_uploads (
       file_id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

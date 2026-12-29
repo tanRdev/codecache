@@ -416,42 +416,51 @@ async function requireProfile(args: ParsedArgs): Promise<CacheProfile> {
 }
 
 async function handleInit(args: ParsedArgs) {
-  const defaultUserId = crypto.randomUUID();
-  const prompt = isInteractiveSession() ? createPromptSession() : null;
+  const interactive = isInteractiveSession() && !getFlag(args, "name") && !getFlag(args, "user-id") && !getFlag(args, "backend");
+  const prompt = interactive ? createPromptSession() : null;
   let name = getFlag(args, "name") ?? "local";
-  let userId = getFlag(args, "user-id") ?? defaultUserId;
-  let backendFlag = getFlag(args, "backend") ?? "sqlite";
-  let databasePath = path.resolve(getFlag(args, "database") ?? getDefaultDatabasePath(name));
+  const requestedUserId = getFlag(args, "user-id");
+  const requestedBackend = getFlag(args, "backend");
+  const requestedDatabase = getFlag(args, "database");
 
   try {
-    if (prompt && !getFlag(args, "name") && !getFlag(args, "user-id") && !getFlag(args, "backend")) {
+    if (prompt) {
       name = await prompt.ask("Profile name", name);
-      databasePath = getDefaultDatabasePath(name);
-      backendFlag = await prompt.choose(
-        "Select a storage backend",
-        ["sqlite"],
-        backendFlag
-      );
+    }
+    const existing = (await listProfiles()).find((profile) => profile.name === name);
+    if (existing) {
+      // Init must not replace an existing profile's database or owner identity.
+      if (existing.mode !== "direct" ||
+          (requestedUserId !== undefined && requestedUserId !== existing.userId) ||
+          (requestedBackend !== undefined && requestedBackend !== existing.backend) ||
+          (requestedDatabase !== undefined && path.resolve(requestedDatabase) !== path.resolve(existing.databasePath ?? getDefaultDatabasePath(name)))) {
+        throw new Error(`Profile '${name}' already exists with a different configuration. Use a new profile name.`);
+      }
+      await setCurrentProfile(name);
+      return sanitizeProfile(existing);
+    }
 
+    let userId = requestedUserId ?? crypto.randomUUID();
+    let backendFlag = requestedBackend ?? "sqlite";
+    let databasePath = path.resolve(requestedDatabase ?? getDefaultDatabasePath(name));
+    if (prompt) {
+      backendFlag = await prompt.choose("Select a storage backend", ["sqlite"], backendFlag);
       userId = await prompt.ask("User id", userId);
       databasePath = path.resolve(await prompt.ask("Database path", databasePath));
     }
+    const profile = await createProfile({
+      name,
+      mode: "direct",
+      backend: parseBackend(backendFlag),
+      connectionString: undefined,
+      databasePath,
+      userId,
+    });
+    await setCurrentProfile(profile.name);
+    return sanitizeProfile(profile);
   } finally {
     prompt?.close();
   }
-
-  const backend = parseBackend(backendFlag);
-
-  const profile = await createProfile({
-    name,
-    mode: "direct",
-    backend,
-    connectionString: undefined,
-    databasePath,
-    userId,
-  });
-  await setCurrentProfile(profile.name);
-  return sanitizeProfile(profile);
 }
 
 async function handleAuth(args: ParsedArgs) {
