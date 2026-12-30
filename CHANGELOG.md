@@ -27,3 +27,12 @@ The project follows [Semantic Versioning](https://semver.org/) after `1.0.0`.
 - The `cache rm` alias receives the same interactive confirmation as the long
   delete command
 - Marketing deployments no longer expose setup, sign-in, or application APIs
+
+## [0.2.1]
+
+### Fixed
+
+- Re-running local initialization preserves the existing library, profile, and owner.
+- Concurrent profile initialization and settings updates no longer overwrite each other.
+- Snippet, tag, and search-index writes remain consistent when database operations fail.
+- Committed attachment deletion is retried safely after interruption.

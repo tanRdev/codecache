@@ -54,7 +54,7 @@ interface ParsedArgs {
   positionals: string[];
 }
 
-const CLI_VERSION = "0.2.0";
+const CLI_VERSION = "0.2.1";
 
 function getHelpText() {
   return `Cache — your personal code library, on your machine.

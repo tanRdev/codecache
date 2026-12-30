@@ -1,6 +1,6 @@
 {
   "name": "@tanrdev/cache",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "A local-first code snippet library for your terminal and browser.",
   "type": "module",
   "license": "MIT",
