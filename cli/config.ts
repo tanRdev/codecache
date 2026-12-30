@@ -1,9 +1,10 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import Database from "better-sqlite3";
 import os from "node:os";
 import path from "node:path";
 import { Effect } from "effect";
 import type { StorageBackend } from "@/lib/storage/types";
-import { ConfigError, FileSystemError, tryFileRead, tryFileWrite, tryParseJson } from "@/lib/effect/cli";
+import { ConfigError, FileSystemError, tryFileRead, tryParseJson } from "@/lib/effect/cli";
 
 export type ProfileMode = "direct" | "remote";
 
@@ -68,13 +69,13 @@ export function getDefaultDatabasePath(profileName = "local") {
   return path.join(getDefaultDataRoot(), `${safeName}.sqlite`);
 }
 
-async function readConfig(): Promise<CacheConfigFile> {
+function readConfig(): CacheConfigFile {
   try {
-    const content = await readFile(getConfigPath(), "utf8");
+    const content = readFileSync(getConfigPath(), "utf8");
     const parsed = JSON.parse(content);
 
-    if (!parsed || typeof parsed !== "object") {
-      return { currentProfileName: null, profiles: [] };
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.profiles)) {
+      throw new Error("Expected a profiles array");
     }
 
     const currentProfileName = typeof parsed.currentProfileName === "string"
@@ -101,6 +102,10 @@ async function readConfig(): Promise<CacheConfigFile> {
 
       return false;
     });
+
+    if (profiles.length !== rawProfiles.length) {
+      throw new Error("Invalid profile entries; repair or restore the configuration before retrying");
+    }
 
     return {
       currentProfileName,
@@ -169,22 +174,39 @@ function readConfigEffect(): Effect.Effect<CacheConfigFile, FileSystemError> {
   );
 }
 
-async function writeConfig(config: CacheConfigFile) {
-  await mkdir(getConfigDir(), { recursive: true });
+function writeConfig(config: CacheConfigFile) {
   const configPath = getConfigPath();
   const temporaryPath = `${configPath}.${process.pid}.tmp`;
-  await writeFile(temporaryPath, `${JSON.stringify(config, null, 2)}\n`, {
+  writeFileSync(temporaryPath, `${JSON.stringify(config, null, 2)}\n`, {
     encoding: "utf8",
     mode: 0o600,
   });
-  await rename(temporaryPath, configPath);
+  renameSync(temporaryPath, configPath);
 }
 
-function writeConfigEffect(config: CacheConfigFile): Effect.Effect<void, FileSystemError> {
-  const configPath = getConfigPath();
-  const content = `${JSON.stringify(config, null, 2)}\n`;
+// SQLite is already a CLI dependency. Its exclusive writer lock is released
+// by the OS even if a process dies. Keep every read/modify/rename synchronous
+// inside the transaction; no asynchronous work can hold the lock.
+function mutateConfig<T>(action: (config: CacheConfigFile) => T): T {
+  mkdirSync(getConfigDir(), { recursive: true, mode: 0o700 });
+  const lock = new Database(path.join(getConfigDir(), "profiles.lock.sqlite"), { timeout: 5000 });
+  try {
+    return lock.transaction(() => action(readConfig())).immediate();
+  } finally {
+    lock.close();
+  }
+}
 
-  return tryFileWrite(configPath, content);
+function mutationError(error: unknown) {
+  return new FileSystemError({
+    operation: "write",
+    path: getConfigPath(),
+    message: error instanceof Error ? error.message : String(error),
+  });
+}
+
+function notFound(profileName: string) {
+  return new ConfigError({ code: "profile_not_found", message: `Profile not found: ${profileName}` });
 }
 
 function normalizeRemoteProfile(profile: RemoteProfile): RemoteProfile {
@@ -195,7 +217,7 @@ function normalizeRemoteProfile(profile: RemoteProfile): RemoteProfile {
 }
 
 export async function listProfiles() {
-  const config = await readConfig();
+  const config = readConfig();
   return config.profiles;
 }
 
@@ -206,82 +228,56 @@ export function listProfilesEffect(): Effect.Effect<CacheProfile[], FileSystemEr
 }
 
 export async function createProfile(profile: CacheProfile) {
-  const config = await readConfig();
-  const nextProfile = profile.mode === "remote" ? normalizeRemoteProfile(profile) : profile;
-  const remainingProfiles = config.profiles.filter((item) => item.name !== nextProfile.name);
-  const nextConfig: CacheConfigFile = {
-    currentProfileName: config.currentProfileName ?? nextProfile.name,
-    profiles: [...remainingProfiles, nextProfile],
-  };
-
-  await writeConfig(nextConfig);
-
-  return nextProfile;
+  return mutateConfig((config) => {
+    const nextProfile = profile.mode === "remote" ? normalizeRemoteProfile(profile) : profile;
+    const remainingProfiles = config.profiles.filter((item) => item.name !== nextProfile.name);
+    writeConfig({
+      currentProfileName: config.currentProfileName ?? nextProfile.name,
+      profiles: [...remainingProfiles, nextProfile],
+    });
+    return nextProfile;
+  });
 }
 
-export function createProfileEffect(
-  profile: CacheProfile
-): Effect.Effect<CacheProfile, FileSystemError> {
-  const nextProfile = profile.mode === "remote" ? normalizeRemoteProfile(profile) : profile;
+export function createProfileEffect(profile: CacheProfile): Effect.Effect<CacheProfile, FileSystemError> {
+  return Effect.tryPromise({ try: () => createProfile(profile), catch: mutationError });
+}
 
-  return readConfigEffect().pipe(
-    Effect.flatMap((config) => {
-      const remainingProfiles = config.profiles.filter((item) => item.name !== nextProfile.name);
-      const nextConfig: CacheConfigFile = {
-        currentProfileName: config.currentProfileName ?? nextProfile.name,
-        profiles: [...remainingProfiles, nextProfile],
-      };
-
-      return writeConfigEffect(nextConfig).pipe(
-        Effect.map(() => nextProfile)
-      );
-    })
-  );
+// Unlike login/upsert, init must never replace an owner or database chosen
+// concurrently by another process. Check again under the writer lock.
+export async function initDirectProfile(profile: DirectProfile, matches: (existing: CacheProfile) => boolean) {
+  return mutateConfig((config) => {
+    const existing = config.profiles.find((item) => item.name === profile.name);
+    if (existing && !matches(existing)) {
+      throw new Error(`Profile '${profile.name}' already exists with a different configuration. Use a new profile name.`);
+    }
+    const result = existing ?? profile;
+    writeConfig({
+      currentProfileName: profile.name,
+      profiles: existing ? config.profiles : [...config.profiles, profile],
+    });
+    return result;
+  });
 }
 
 export async function setCurrentProfile(profileName: string) {
-  const config = await readConfig();
-  const match = config.profiles.find((profile) => profile.name === profileName);
-
-  if (!match) {
-    throw new Error(`Profile not found: ${profileName}`);
-  }
-
-  await writeConfig({
-    ...config,
-    currentProfileName: profileName,
-  });
-
-  return match;
-}
-
-export function setCurrentProfileEffect(
-  profileName: string
-): Effect.Effect<CacheProfile, ConfigError | FileSystemError> {
-  return Effect.gen(function* () {
-    const config = yield* readConfigEffect();
+  return mutateConfig((config) => {
     const match = config.profiles.find((profile) => profile.name === profileName);
-
-    if (!match) {
-      return yield* Effect.fail(
-        new ConfigError({
-          code: "profile_not_found",
-          message: `Profile not found: ${profileName}`,
-        })
-      );
-    }
-
-    yield* writeConfigEffect({
-      ...config,
-      currentProfileName: profileName,
-    });
-
+    if (!match) throw notFound(profileName);
+    writeConfig({ ...config, currentProfileName: profileName });
     return match;
   });
 }
 
+export function setCurrentProfileEffect(profileName: string): Effect.Effect<CacheProfile, ConfigError | FileSystemError> {
+  return Effect.tryPromise({
+    try: () => setCurrentProfile(profileName),
+    catch: (error) => error instanceof ConfigError ? error : mutationError(error),
+  });
+}
+
 export async function getCurrentProfile() {
-  const config = await readConfig();
+  const config = readConfig();
 
   if (!config.currentProfileName) {
     return null;
@@ -303,7 +299,7 @@ export function getCurrentProfileEffect(): Effect.Effect<CacheProfile | null, Fi
 }
 
 export async function getProfile(profileName: string) {
-  const config = await readConfig();
+  const config = readConfig();
   return config.profiles.find((profile) => profile.name === profileName) ?? null;
 }
 
@@ -318,84 +314,33 @@ export function getProfileEffect(
 }
 
 export async function updateProfile(profileName: string, updater: (profile: CacheProfile) => CacheProfile) {
-  const config = await readConfig();
-  const match = config.profiles.find((profile) => profile.name === profileName);
-
-  if (!match) {
-    throw new Error(`Profile not found: ${profileName}`);
-  }
-
-  const nextProfile = updater(match);
-  const profiles = config.profiles.map((profile) =>
-    profile.name === profileName ? nextProfile : profile
-  );
-
-  await writeConfig({
-    currentProfileName: config.currentProfileName,
-    profiles,
-  });
-
-  return nextProfile;
-}
-
-export function updateProfileEffect(
-  profileName: string,
-  updater: (profile: CacheProfile) => CacheProfile
-): Effect.Effect<CacheProfile, ConfigError | FileSystemError> {
-  return Effect.gen(function* () {
-    const config = yield* readConfigEffect();
+  return mutateConfig((config) => {
     const match = config.profiles.find((profile) => profile.name === profileName);
-
-    if (!match) {
-      return yield* Effect.fail(
-        new ConfigError({
-          code: "profile_not_found",
-          message: `Profile not found: ${profileName}`,
-        })
-      );
-    }
-
+    if (!match) throw notFound(profileName);
     const nextProfile = updater(match);
-    const profiles = config.profiles.map((profile) =>
-      profile.name === profileName ? nextProfile : profile
-    );
-
-    yield* writeConfigEffect({
-      currentProfileName: config.currentProfileName,
-      profiles,
-    });
-
+    const profiles = config.profiles.map((profile) => profile.name === profileName ? nextProfile : profile);
+    writeConfig({ currentProfileName: config.currentProfileName, profiles });
     return nextProfile;
   });
 }
 
-export async function deleteProfile(profileName: string) {
-  const config = await readConfig();
-  const profiles = config.profiles.filter((profile) => profile.name !== profileName);
-  const currentProfileName = config.currentProfileName === profileName
-    ? profiles[0]?.name ?? null
-    : config.currentProfileName;
-
-  await writeConfig({
-    currentProfileName,
-    profiles,
+export function updateProfileEffect(
+  profileName: string, updater: (profile: CacheProfile) => CacheProfile,
+): Effect.Effect<CacheProfile, ConfigError | FileSystemError> {
+  return Effect.tryPromise({
+    try: () => updateProfile(profileName, updater),
+    catch: (error) => error instanceof ConfigError ? error : mutationError(error),
   });
 }
 
-export function deleteProfileEffect(
-  profileName: string
-): Effect.Effect<void, FileSystemError> {
-  return readConfigEffect().pipe(
-    Effect.flatMap((config) => {
-      const profiles = config.profiles.filter((profile) => profile.name !== profileName);
-      const currentProfileName = config.currentProfileName === profileName
-        ? profiles[0]?.name ?? null
-        : config.currentProfileName;
+export async function deleteProfile(profileName: string) {
+  return mutateConfig((config) => {
+    const profiles = config.profiles.filter((profile) => profile.name !== profileName);
+    const currentProfileName = config.currentProfileName === profileName ? profiles[0]?.name ?? null : config.currentProfileName;
+    writeConfig({ currentProfileName, profiles });
+  });
+}
 
-      return writeConfigEffect({
-        currentProfileName,
-        profiles,
-      });
-    })
-  );
+export function deleteProfileEffect(profileName: string): Effect.Effect<void, FileSystemError> {
+  return Effect.tryPromise({ try: () => deleteProfile(profileName), catch: mutationError });
 }

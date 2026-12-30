@@ -148,4 +148,44 @@ describe("local CLI", () => {
       "Add jitter before production use.\n"
     );
   }, 30_000);
+  it("serializes profile writers without silently changing an owner", async () => {
+    const leftDb = path.join(temporaryRoot, "left.sqlite");
+    const rightDb = path.join(temporaryRoot, "right.sqlite");
+    const [left, right] = await Promise.all([
+      run("init", "--name", "left", "--database", leftDb),
+      run("init", "--name", "right", "--database", rightDb),
+    ]);
+    await expect(run("profile", "use", "left")).resolves.toEqual(left);
+    await expect(run("profile", "use", "right")).resolves.toEqual(right);
+
+    const shared = path.join(temporaryRoot, "shared.sqlite");
+    const [first, second] = await Promise.all([
+      run("init", "--name", "shared", "--database", shared),
+      run("init", "--name", "shared", "--database", shared),
+    ]);
+    expect(first).toEqual(second);
+    await expect(run("profile", "use", "shared")).resolves.toEqual(first);
+
+    const conflicting = await Promise.allSettled([
+      run("init", "--name", "conflict", "--user-id", "first-owner", "--database", shared),
+      run("init", "--name", "conflict", "--user-id", "second-owner", "--database", shared),
+    ]);
+    const fulfilled = conflicting.filter((result) => result.status === "fulfilled");
+    expect(fulfilled).toHaveLength(1);
+    expect(await run("profile", "use", "conflict")).toEqual(fulfilled[0].value);
+  }, 30_000);
+
+  it("does not overwrite a malformed existing configuration", async () => {
+    const profiles = path.join(configRoot, "profiles.json");
+    const before = await readFile(profiles, "utf8");
+    const broken = '{"profiles":[{"name":"incomplete"}]}';
+    try {
+      await writeFile(profiles, broken);
+      await expect(run("init", "--name", "another")).rejects.toThrow();
+      expect(await readFile(profiles, "utf8")).toEqual(broken);
+    } finally {
+      await writeFile(profiles, before);
+    }
+  }, 30_000);
+
 });
